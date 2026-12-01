@@ -4,10 +4,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, distinct, or_
 from uuid import UUID, uuid4
 import uuid as uuid_mod
-from datetime import datetime, date as date_type
+from datetime import datetime, timezone, date as date_type
 from typing import Dict, List, Optional
 import os
+import re
 import logging
+import httpx
 from app.database import get_db_with_tenant
 from app.middleware.auth import require_auth
 from app.models import VegetationScene, VegetationIndexCache, VegetationJob, VegetationCropSeason
@@ -35,34 +37,78 @@ async def _resolve_entity_name(entity_id: str, tenant_id: str) -> Optional[str]:
         pass
     return None
 
+ROI_ZONE_TYPE = "AgriManagementZone"
+_PARCEL_PREFIX = "urn:ngsi-ld:AgriParcel:"
+_ROI_MAX_LABEL = 80
+# The parcel's own segment goes into the zone id: a safe charset and a bounded length.
+_PARCEL_SEGMENT = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_PARCEL_TYPES = ("AgriParcel", "https://saref.etsi.org/saref4agri/AgriParcel")
+
+
+def _status_of(exc: Exception) -> Optional[int]:
+    return exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+
+
+def roi_zone_entity(tenant_id: str, parent_id: str, geometry: dict, name: Optional[str],
+                    run_hex: str, now: datetime) -> dict:
+    """A region of interest as a one-zone manual zoning of its parcel.
+
+    A zone is not a parcel: it is an AgriManagementZone linked by hasAgriParcel.
+    ``zoningMethod: manual`` keeps it out of the default (automatic) zoning, and
+    the ``roi-`` id never collides with the clustering run's ``{parcel}:Z`` ids.
+    """
+    short = parent_id.split(":")[-1]
+    label = (name or "").strip()[:_ROI_MAX_LABEL] or "ROI"
+    return {
+        "id": f"urn:ngsi-ld:{ROI_ZONE_TYPE}:{tenant_id}:{short}:roi-{run_hex[:8]}",
+        "type": ROI_ZONE_TYPE,
+        "hasAgriParcel": {"type": "Relationship", "object": parent_id},
+        "location": {"type": "GeoProperty", "value": geometry},
+        "zoningMethod": {"type": "Property", "value": "manual"},
+        "zoningRunId": {"type": "Property", "value": f"roi-{run_hex}"},
+        "dateZoned": {"type": "Property",
+                      "value": {"@type": "DateTime", "@value": now.astimezone(timezone.utc).isoformat()}},
+        "zoneLabel": {"type": "Property", "value": label},
+        "zoneRank": {"type": "Property", "value": 1},
+    }
+
+
 @router.post("/roi", status_code=status.HTTP_201_CREATED)
 async def create_roi(request: dict, current_user: dict = Depends(require_auth)):
-    """Crea una Management Zone (ROI) en Orion-LD."""
+    """Create a region of interest as an AgriManagementZone of an existing parcel."""
+    tenant_id = current_user['tenant_id']
+    parent_id = request.get("parent_id")
+    geometry = request.get("geometry")
+    if not isinstance(parent_id, str) or not parent_id.startswith(_PARCEL_PREFIX) \
+            or not _PARCEL_SEGMENT.fullmatch(parent_id[len(_PARCEL_PREFIX):]):
+        raise HTTPException(status_code=422, detail="parent_id must be an AgriParcel id")
+    if not isinstance(geometry, dict) or geometry.get("type") not in ("Polygon", "MultiPolygon"):
+        raise HTTPException(status_code=422, detail="geometry must be a GeoJSON Polygon or MultiPolygon")
+    entity = roi_zone_entity(tenant_id, parent_id, geometry, request.get("name"),
+                             uuid4().hex, datetime.now(timezone.utc))
+    orion = OrionClient(tenant_id)
     try:
-        tenant_id = current_user['tenant_id']
-        orion = OrionClient(tenant_id)
+        # The whole entity (no attrs filter: it 404s on an existing parcel) with the Link.
         try:
-            entity_id = f"urn:ngsi-ld:AgriParcel:{uuid4()}"
-            entity = {
-                "id": entity_id,
-                "type": "AgriParcel",
-                "name": {"type": "Property", "value": request.get("name")},
-                "location": {"type": "GeoProperty", "value": request.get("geometry")},
-                "category": {"type": "Property", "value": ["managementZone"]},
-                "dateCreated": {"type": "Property", "value": datetime.now().isoformat()}
-            }
-            
-            if request.get("parent_id"):
-                # A zone inside a parcel links to it like every subparcel.
-                entity["hasAgriParcel"] = {"type": "Relationship", "object": request.get("parent_id")}
-                
+            parent = await orion.get_entity(parent_id)
+        except Exception as exc:
+            if _status_of(exc) == 404:
+                raise HTTPException(status_code=422, detail="parent parcel not found")
+            logger.exception("ROI parent read failed: tenant_id=%s parent_id=%s", tenant_id, parent_id)
+            raise HTTPException(status_code=502, detail="ROI could not be created")
+        if parent.get("type") not in _PARCEL_TYPES:
+            raise HTTPException(status_code=422, detail="parent_id must be an AgriParcel id")
+        try:
             await orion.create_entity(entity)
-            return {"id": entity_id, "message": "ROI created successfully"}
-        finally:
-            await orion.close()
-    except Exception as e:
-        logger.error(f"ROI creation failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        except Exception as exc:
+            if _status_of(exc) == 400:
+                logger.warning("ROI rejected by the broker: tenant_id=%s parent_id=%s", tenant_id, parent_id)
+                raise HTTPException(status_code=422, detail="ROI rejected as invalid")
+            logger.exception("ROI creation failed: tenant_id=%s parent_id=%s", tenant_id, parent_id)
+            raise HTTPException(status_code=502, detail="ROI could not be created")
+    finally:
+        await orion.close()
+    return {"id": entity["id"], "message": "ROI created successfully"}
 
 @router.get("/{entity_id}/data-status")
 async def get_entity_data_status(
