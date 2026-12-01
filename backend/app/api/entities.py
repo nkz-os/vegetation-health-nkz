@@ -7,7 +7,9 @@ import uuid as uuid_mod
 from datetime import datetime, timezone, date as date_type
 from typing import Dict, List, Optional
 import os
+import re
 import logging
+import httpx
 from app.database import get_db_with_tenant
 from app.middleware.auth import require_auth
 from app.models import VegetationScene, VegetationIndexCache, VegetationJob, VegetationCropSeason
@@ -38,6 +40,13 @@ async def _resolve_entity_name(entity_id: str, tenant_id: str) -> Optional[str]:
 ROI_ZONE_TYPE = "AgriManagementZone"
 _PARCEL_PREFIX = "urn:ngsi-ld:AgriParcel:"
 _ROI_MAX_LABEL = 80
+# The parcel's own segment goes into the zone id: a safe charset and a bounded length.
+_PARCEL_SEGMENT = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_PARCEL_TYPES = ("AgriParcel", "https://saref.etsi.org/saref4agri/AgriParcel")
+
+
+def _status_of(exc: Exception) -> Optional[int]:
+    return exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
 
 
 def roi_zone_entity(tenant_id: str, parent_id: str, geometry: dict, name: Optional[str],
@@ -71,7 +80,7 @@ async def create_roi(request: dict, current_user: dict = Depends(require_auth)):
     parent_id = request.get("parent_id")
     geometry = request.get("geometry")
     if not isinstance(parent_id, str) or not parent_id.startswith(_PARCEL_PREFIX) \
-            or len(parent_id) == len(_PARCEL_PREFIX):
+            or not _PARCEL_SEGMENT.fullmatch(parent_id[len(_PARCEL_PREFIX):]):
         raise HTTPException(status_code=422, detail="parent_id must be an AgriParcel id")
     if not isinstance(geometry, dict) or geometry.get("type") not in ("Polygon", "MultiPolygon"):
         raise HTTPException(status_code=422, detail="geometry must be a GeoJSON Polygon or MultiPolygon")
@@ -79,10 +88,24 @@ async def create_roi(request: dict, current_user: dict = Depends(require_auth)):
                              uuid4().hex, datetime.now(timezone.utc))
     orion = OrionClient(tenant_id)
     try:
-        await orion.create_entity(entity)
-    except Exception:
-        logger.exception("ROI creation failed: tenant_id=%s parent_id=%s", tenant_id, parent_id)
-        raise HTTPException(status_code=502, detail="ROI could not be created")
+        # The whole entity (no attrs filter: it 404s on an existing parcel) with the Link.
+        try:
+            parent = await orion.get_entity(parent_id)
+        except Exception as exc:
+            if _status_of(exc) == 404:
+                raise HTTPException(status_code=422, detail="parent parcel not found")
+            logger.exception("ROI parent read failed: tenant_id=%s parent_id=%s", tenant_id, parent_id)
+            raise HTTPException(status_code=502, detail="ROI could not be created")
+        if parent.get("type") not in _PARCEL_TYPES:
+            raise HTTPException(status_code=422, detail="parent_id must be an AgriParcel id")
+        try:
+            await orion.create_entity(entity)
+        except Exception as exc:
+            if _status_of(exc) == 400:
+                logger.warning("ROI rejected by the broker: tenant_id=%s parent_id=%s", tenant_id, parent_id)
+                raise HTTPException(status_code=422, detail="ROI rejected as invalid")
+            logger.exception("ROI creation failed: tenant_id=%s parent_id=%s", tenant_id, parent_id)
+            raise HTTPException(status_code=502, detail="ROI could not be created")
     finally:
         await orion.close()
     return {"id": entity["id"], "message": "ROI created successfully"}

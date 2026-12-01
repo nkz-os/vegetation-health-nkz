@@ -1,5 +1,6 @@
 import json
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -9,16 +10,30 @@ PARENT = "urn:ngsi-ld:AgriParcel:p-1"
 SQUARE = {"type": "Polygon", "coordinates": [[[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]]}
 
 
+def _http_error(code):
+    req = httpx.Request("POST", "http://broker/ngsi-ld/v1/entities")
+    return httpx.HTTPStatusError("broker", request=req, response=httpx.Response(code, request=req))
+
+
 class _Orion:
     created = []
-    fail = False
+    fail = False  # False, or an exception raised on create
+    stored = {}
+    read_fail = None
 
     def __init__(self, *a, **k):
         pass
 
+    async def get_entity(self, entity_id):
+        if _Orion.read_fail:
+            raise _Orion.read_fail
+        if entity_id not in _Orion.stored:
+            raise _http_error(404)
+        return _Orion.stored[entity_id]
+
     async def create_entity(self, entity):
         if _Orion.fail:
-            raise RuntimeError("broker down")
+            raise _Orion.fail
         _Orion.created.append(entity)
 
     async def close(self):
@@ -30,6 +45,9 @@ def orion(monkeypatch):
     monkeypatch.setattr(entities, "OrionClient", _Orion)
     _Orion.created.clear()
     _Orion.fail = False
+    _Orion.read_fail = None
+    _Orion.stored = {PARENT: {"id": PARENT, "type": "AgriParcel"},
+                     "urn:ngsi-ld:AgriParcel:z-1": {"id": "urn:ngsi-ld:AgriParcel:z-1", "type": "Device"}}
 
 
 async def _create(**body):
@@ -68,6 +86,12 @@ async def test_a_roi_is_a_manual_zoning_so_it_never_becomes_the_default():
     {"geometry": SQUARE},
     {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriManagementZone:x"},
     {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriParcel:"},
+    {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriParcel:p 1"},
+    {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriParcel:p/1"},
+    {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriParcel:p?1"},
+    {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriParcel:" + "a" * 65},
+    {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriParcel:missing"},
+    {"geometry": SQUARE, "parent_id": "urn:ngsi-ld:AgriParcel:z-1"},
     {"parent_id": PARENT},
     {"parent_id": PARENT, "geometry": {"type": "Point", "coordinates": [0, 0]}},
 ])
@@ -79,9 +103,24 @@ async def test_an_invalid_roi_is_rejected_and_nothing_is_written(body):
 
 
 @pytest.mark.asyncio
-async def test_a_broker_failure_is_a_502_without_internal_detail():
-    _Orion.fail = True
+async def test_the_longest_safe_parcel_segment_is_accepted():
+    long_id = "urn:ngsi-ld:AgriParcel:" + "a" * 64  # control for the 65-char rejection
+    _Orion.stored[long_id] = {"id": long_id, "type": "AgriParcel"}
+    await _create(geometry=SQUARE, parent_id=long_id)
+    assert len(_Orion.created) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_create, on_read, code", [
+    (RuntimeError("broker down"), None, 502),
+    (_http_error(500), None, 502),
+    (_http_error(400), None, 422),
+    (False, _http_error(503), 502),
+])
+async def test_broker_errors_map_without_internal_detail(on_create, on_read, code):
+    _Orion.fail, _Orion.read_fail = on_create, on_read
     with pytest.raises(HTTPException) as err:
         await _create(name="z", geometry=SQUARE, parent_id=PARENT)
-    assert err.value.status_code == 502
-    assert "broker down" not in err.value.detail
+    assert err.value.status_code == code
+    assert "broker" not in err.value.detail
+    assert _Orion.created == []
