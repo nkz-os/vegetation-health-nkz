@@ -155,25 +155,6 @@ def test_delete_zone_products_targets_zone_ids():
                                ("urn:ngsi-ld:EOProduct:acme:zone:p1:abcdef12-low:2026-06-01", "NDVI")]
 
 
-def test_parcel_series_excludes_zone_rows():
-    from unittest.mock import MagicMock
-    from app.api import timeseries_adapter as ts
-
-    when = datetime(2026, 6, 1, tzinfo=timezone.utc)
-    rows = [
-        {"observed_at": when, "payload": {"ndvi": {"value": 0.7}}},
-        {"observed_at": when, "payload": {"ndvi": {"value": 0.2},
-                                           "hasAgriParcelZone": {"type": "Relationship", "object": ZONE["zone_urn"]}}},
-    ]
-    cur = MagicMock(); cur.fetchall.return_value = rows
-    conn = MagicMock(); conn.cursor.return_value = cur
-    with patch("psycopg2.connect", return_value=conn):
-        pts = asyncio.run(ts._history_from_telemetry_events(
-            "acme", "urn:ngsi-ld:AgriParcel:acme:p1", "NDVI",
-            datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2027, 1, 1, tzinfo=timezone.utc)))
-    assert [p["mean"] for p in pts] == [0.7]
-
-
 def test_sar_zone_sigma0_from_calibrated_parcel_raster(tmp_path):
     import math
     import rasterio

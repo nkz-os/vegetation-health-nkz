@@ -1,25 +1,27 @@
 """
-DataHub adapter: GET /api/timeseries/entities/{entity_id}/data (Phase 5).
+History of a parcel's index, from the scene rows of telemetry_events (read only).
 
-Contract: ADAPTER_SPEC.md + Action Plan §11.
-- Path: GET /api/timeseries/entities/{entity_id}/data (no /api/vegetation prefix).
-- Query: attribute (required), start_time, end_time (ISO 8601), resolution (optional), format (arrow).
-- Response: Arrow IPC stream, columns timestamp (float64, epoch seconds), value (float64).
-- Empty: 204 No Content.
+The telemetry worker keeps every EOSatelliteImagery notification whole: a row per write, dated by its
+arrival. Two routes serve the same series (backend/CONTRACT.md, section 3):
+- GET /api/vegetation/bff/history: JSON points.
+- GET /api/timeseries/entities/{entity_id}/data: Arrow IPC stream, columns timestamp (float64, epoch
+  seconds) and value (float64); 204 without data.
 """
 
 import asyncio
 import io
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 
 import pyarrow as pa
 import pyarrow.ipc
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
+from nkz_platform_sdk.eo import EOObservation, parse_eo_entities
 
 from app.middleware.auth import require_auth
+from app.services.eo_satellite_imagery import ENTITY_TYPE, INDEX_NAMES, Family, target_id
 
 logger = logging.getLogger(__name__)
 
@@ -27,246 +29,132 @@ router = APIRouter(tags=["timeseries-adapter"])
 
 ARROW_MIME = "application/vnd.apache.arrow.stream"
 
-# ---------------------------------------------------------------------------
-# BFF: JSON historical endpoint for EOProduct entities (reads from
-# telemetry_events hypertable populated via NGSI-LD subscription).
-# Only SELECT — zero INSERT. Used by the frontend timeseries chart.
-# ---------------------------------------------------------------------------
+# The worker keeps the type as notified: the short name, or the IRI without the platform context.
+_SCENE_TYPES = [ENTITY_TYPE, f"https://smartdatamodels.org/dataModel.SatelliteImagery/{ENTITY_TYPE}"]
+
+# The last row of a scene is its state: every write leaves one, and a withdrawn scene ends in a
+# tombstone, which has no sensing date. So the row is chosen first, and only then looked at.
+_SCENES_SQL = """
+    SELECT raw FROM (
+        SELECT DISTINCT ON (entity_id) payload->'raw' AS raw, payload->'tombstone' AS tombstone
+        FROM telemetry_events
+        WHERE tenant_id = %s
+          AND device_id = %s
+          AND entity_type = ANY(%s)
+          AND starts_with(entity_id, %s)
+          AND observed_at >= %s
+        ORDER BY entity_id, id DESC
+    ) latest
+    WHERE tombstone IS DISTINCT FROM 'true'::jsonb
+"""
 
 
-_ZONE_RELATION_KEYS = (
-    "hasAgriParcelZone",
-    "nkz:hasAgriParcelZone",
-    "https://nkz-os.org/ns/hasAgriParcelZone",
-    "hasAgriManagementZone",
-    "nkz:hasAgriManagementZone",
-    "https://nkz-os.org/ns/hasAgriManagementZone",
-)
+def _telemetry_events_url() -> str:
+    url = (os.getenv("TELEMETRY_EVENTS_DATABASE_URL") or os.getenv("TIMESERIES_DATABASE_URL")
+           or os.getenv("DATABASE_URL"))
+    if not url:
+        raise ValueError("TELEMETRY_EVENTS_DATABASE_URL, TIMESERIES_DATABASE_URL or DATABASE_URL must be set")
+    return url
 
 
-def _is_zone_product(payload: dict) -> bool:
-    """True for per-zone EOProducts, which never belong to the parcel series."""
-    return any(k in payload for k in _ZONE_RELATION_KEYS)
+def _fetch_scenes(tenant_id: str, target: str, since: date) -> list:
+    """Blocking read of the parcel's single optical scenes; run it in a worker thread."""
+    import psycopg2
+
+    conn = psycopg2.connect(_telemetry_events_url())
+    try:
+        cur = conn.cursor()
+        cur.execute(_SCENES_SQL, (
+            tenant_id,
+            f"parcel:{target}",
+            _SCENE_TYPES,
+            f"urn:ngsi-ld:{ENTITY_TYPE}:{tenant_id}:parcel:{target}:{Family.S2_INDICES.value}:",
+            datetime.combine(since, time.min, tzinfo=timezone.utc),  # a scene never arrives before its day
+        ))
+        return [row[0] for row in cur.fetchall()]
+    finally:
+        conn.close()
 
 
-def _get_telemetry_events_url() -> str:
-    """TimescaleDB connection for telemetry_events (may differ from legacy telemetry table)."""
-    return os.getenv("TELEMETRY_EVENTS_DATABASE_URL") or os.getenv("TIMESERIES_DATABASE_URL") or os.getenv("DATABASE_URL", "")
+def _day(value: str, name: str) -> date:
+    """The UTC day of an ISO 8601 date or instant."""
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid {name}: {e}")
+    return (moment if moment.tzinfo is None else moment.astimezone(timezone.utc)).date()
+
+
+async def _index_history(tenant_id: str, parcel_urn: str, index: str, since: date, until: date) -> list[EOObservation]:
+    """The parcel's scenes holding the index, sensed between the two days (both included), oldest first."""
+    try:
+        target = target_id(parcel_urn)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid entity_id: {e}")
+    if index not in INDEX_NAMES:
+        return []
+    try:
+        scenes = await asyncio.to_thread(_fetch_scenes, tenant_id, target, since)
+    except Exception as e:
+        logger.exception("Scene history query failed tenant=%s parcel=%s: %s", tenant_id, parcel_urn, e)
+        raise HTTPException(status_code=500, detail="Error querying historical data")
+    found = parse_eo_entities(scenes, names={index}, require={index})
+    return [o for o in found if since <= o.sensing_day <= until]
 
 
 @router.get("/api/vegetation/bff/history")
 async def get_vegetation_history(
     entity_id: str = Query(..., description="AgriParcel entity URN"),
     index_type: str = Query("NDVI", description="Index type: NDVI, EVI, SAVI, GNDVI, NDRE"),
-    start: str = Query(..., description="ISO 8601 start date"),
-    end: str = Query(..., description="ISO 8601 end date"),
+    start: str = Query(..., description="First sensing day, ISO 8601"),
+    end: str = Query(..., description="Last sensing day (included), ISO 8601"),
     current_user: dict = Depends(require_auth),
 ):
-    """Return historical vegetation index data from telemetry_events.
-
-    Queries the telemetry_events hypertable for EOProduct entities linked to
-    the given parcel (canonical vegetation-index entity, see Task 1/5).
-    Returns JSON points for the frontend chart.
-    """
-    tenant_id = current_user["tenant_id"]
-
-    try:
-        start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
-        end_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid date: {e}")
-
-    if start_dt.tzinfo is None:
-        start_dt = start_dt.replace(tzinfo=timezone.utc)
-    if end_dt.tzinfo is None:
-        end_dt = end_dt.replace(tzinfo=timezone.utc)
-
-    points = await _history_from_telemetry_events(
-        tenant_id, entity_id, index_type, start_dt, end_dt,
-    )
-
-    if not points:
-        return {"points": []}
-
-    return {"points": points}
-
-
-def _fetch_eo_rows(url: str, tenant_id: str, eo_prefix: str, start_dt: datetime, end_dt: datetime) -> list:
-    """Blocking read of the parcel's EOProduct rows from telemetry_events; run it in a worker thread."""
-    import psycopg2
-    from psycopg2.extras import RealDictCursor
-
-    conn = None
-    try:
-        conn = psycopg2.connect(url, cursor_factory=RealDictCursor)
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT observed_at, payload
-            FROM telemetry_events
-            WHERE tenant_id = %s
-              AND entity_type = 'EOProduct'
-              AND entity_id LIKE %s
-              AND entity_id NOT LIKE %s
-              AND observed_at >= %s
-              AND observed_at < %s
-            ORDER BY observed_at ASC
-            """,
-            (tenant_id, eo_prefix + "%", f"urn:ngsi-ld:EOProduct:{tenant_id}:zone:%", start_dt, end_dt),
-        )
-        rows = cur.fetchall()
-        cur.close()
-        return rows
-    finally:
-        if conn:
-            conn.close()
-
-
-async def _history_from_telemetry_events(
-    tenant_id: str,
-    parcel_id: str,
-    index_type: str,
-    start_dt: datetime,
-    end_dt: datetime,
-) -> list:
-    """Read from telemetry_events hypertable: EOProduct entities for this parcel.
-
-    EOProduct id pattern (Task 1 writer): urn:ngsi-ld:EOProduct:{tenant}:{parcel_short10}:{date}
-    where parcel_short10 = the parcel URN's last segment truncated to 10 chars.
-    The index attribute is the lowercased index name, a Property whose `value`
-    is the zonal mean, with sub-Properties min/max/std.
-    """
-    import json as json_mod
-
-    parcel_short = (parcel_id.split(":")[-1] if ":" in parcel_id else parcel_id)[:10]
-    eo_prefix = f"urn:ngsi-ld:EOProduct:{tenant_id}:{parcel_short}:"
-    index_key = index_type.lower()
-
-    try:
-        rows = await asyncio.to_thread(_fetch_eo_rows, _get_telemetry_events_url(), tenant_id, eo_prefix, start_dt, end_dt)
-    except Exception as e:
-        logger.exception("BFF telemetry_events query failed: %s", e)
-        raise HTTPException(status_code=500, detail="Error querying historical data")
-
-    points = []
-    for row in rows:
-        payload = row.get("payload") or {}
-        if isinstance(payload, str):
-            payload = json_mod.loads(payload)
-
-        if _is_zone_product(payload):
-            continue  # per-zone product, never part of the parcel series
-
-        idx = payload.get(index_key) or {}
-        mean_val = idx.get("value") if isinstance(idx, dict) else None
-        if mean_val is None:
-            continue
-
-        def _sub(key):
-            v = idx.get(key)
-            return float(v["value"]) if isinstance(v, dict) and v.get("value") is not None else None
-
-        points.append({
-            "date": row["observed_at"].isoformat() if hasattr(row["observed_at"], "isoformat") else str(row["observed_at"]),
-            "mean": float(mean_val),
-            "min": _sub("min"),
-            "max": _sub("max"),
-            "std": _sub("std"),
-        })
-
-    return points
-
-
-def _get_postgres_url() -> str:
-    url = os.getenv("TIMESERIES_DATABASE_URL") or os.getenv("DATABASE_URL")
-    if not url:
-        raise ValueError("TIMESERIES_DATABASE_URL or DATABASE_URL must be set")
-    return url
+    """Points of the parcel's index history for the chart, one per scene, dated by its sensing day."""
+    index = index_type.lower()
+    history = await _index_history(
+        current_user["tenant_id"], entity_id, index, _day(start, "start"), _day(end, "end"))
+    return {"points": [
+        {
+            "date": o.sensing_day.isoformat(),
+            "mean": o.values[index],
+            "min": o.values.get(f"{index}.min"),
+            "max": o.values.get(f"{index}.max"),
+            "std": o.values.get(f"{index}.std"),
+        }
+        for o in history
+    ]}
 
 
 @router.get("/api/timeseries/entities/{entity_id}/data")
 async def get_timeseries_data(
     entity_id: str,
     attribute: str = Query(..., description="Attribute name (e.g. ndvi, MSAVI)"),
-    start_time: str = Query(..., description="ISO 8601 range start (inclusive)"),
-    end_time: str = Query(..., description="ISO 8601 range end (exclusive)"),
+    start_time: str = Query(..., description="First sensing day, ISO 8601"),
+    end_time: str = Query(..., description="Last sensing day (included), ISO 8601"),
     resolution: int = Query(None, description="Target number of points (optional downsampling)"),
     format: str = Query("arrow", description="arrow (required) or json"),
     current_user: dict = Depends(require_auth),
 ):
-    """
-    Return vegetation timeseries from platform telemetry table as Arrow IPC.
-
-    DataHub BFF calls this with Fiware-Service and Authorization. Tenant from JWT.
-    Timestamp column is Unix epoch **seconds** (float64) per ADAPTER_SPEC.
-
-    {entity_id} is the parcel URN (spec §4.1: per-parcel timeseries). EOProduct
-    rows are matched by id prefix urn:ngsi-ld:EOProduct:{tenant}:{parcel_short10}:
-    — same scheme as _history_from_telemetry_events — so all acquisitions for
-    the parcel are returned, not just one exact EOProduct id.
-    """
+    """The same series as the JSON route, as an Arrow IPC stream. ``entity_id`` is the parcel URN."""
     if format != "arrow":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only format=arrow is supported",
         )
-
-    tenant_id = current_user["tenant_id"]
-
-    try:
-        start_dt = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
-        end_dt = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
-    except ValueError as e:
+    since, until = _day(start_time, "start_time"), _day(end_time, "end_time")
+    if since > until:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid start_time or end_time: {e}",
-        )
-    if start_dt.tzinfo is None:
-        start_dt = start_dt.replace(tzinfo=timezone.utc)
-    if end_dt.tzinfo is None:
-        end_dt = end_dt.replace(tzinfo=timezone.utc)
-    if start_dt >= end_dt:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="start_time must be before end_time",
+            detail="start_time must not be after end_time",
         )
 
-    import json as json_mod
-
-    index_key = attribute.lower()
-    parcel_short = (entity_id.split(":")[-1] if ":" in entity_id else entity_id)[:10]
-    eo_prefix = f"urn:ngsi-ld:EOProduct:{tenant_id}:{parcel_short}:"
-
-    try:
-        rows = await asyncio.to_thread(_fetch_eo_rows, _get_postgres_url(), tenant_id, eo_prefix, start_dt, end_dt)
-    except Exception as e:
-        logger.exception("Timeseries query failed: %s", e)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Error processing timeseries request",
-        ) from e
-
-    timestamps_sec = []
-    values = []
-    for r in rows:
-        payload = r.get("payload") or {}
-        if isinstance(payload, str):
-            payload = json_mod.loads(payload)
-
-        if _is_zone_product(payload):
-            continue  # per-zone product, never part of the parcel series
-
-        idx = payload.get(index_key) or {}
-        value_numeric = idx.get("value") if isinstance(idx, dict) else None
-        if value_numeric is None:
-            continue
-
-        t = r["observed_at"]
-        timestamps_sec.append(float(t.timestamp()) if hasattr(t, "timestamp") else float(t))
-        values.append(float(value_numeric))
-
-    if not timestamps_sec:
+    index = attribute.lower()
+    history = await _index_history(current_user["tenant_id"], entity_id, index, since, until)
+    if not history:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
+    timestamps_sec = [datetime.combine(o.sensing_day, time.min, tzinfo=timezone.utc).timestamp() for o in history]
+    values = [float(o.values[index]) for o in history]
 
     if resolution and resolution > 0 and len(timestamps_sec) > resolution:
         step = max(1, len(timestamps_sec) // resolution)
