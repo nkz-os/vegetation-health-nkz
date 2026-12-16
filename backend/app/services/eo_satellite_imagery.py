@@ -275,6 +275,16 @@ def _check_urn(urn: str, what: str) -> None:
         raise ValueError(f"{what} is not a URN the reader accepts: {urn!r}")
 
 
+def target_id(target_urn: str) -> str:
+    """The target segment of a scene id: what follows the type in the URN of the parcel or zone."""
+    if not target_urn:
+        raise ValueError("target urn is required")
+    _check_urn(target_urn, "target urn")
+    match = _URN_PREFIX.match(target_urn)
+    if not match or not match.group("rest"):
+        raise ValueError(f"target urn must be urn:ngsi-ld:<Type>:<id>, got {target_urn!r}")
+    return match.group("rest")
+
 
 def entity_id(tenant: str, target_kind: Literal["parcel", "zone"], target_urn: str, family: Family, day: date) -> str:
     if target_kind not in ("parcel", "zone"):
@@ -283,14 +293,7 @@ def entity_id(tenant: str, target_kind: Literal["parcel", "zone"], target_urn: s
         raise ValueError(f"tenant must be non-empty and contain no ':', got {tenant!r}")
     if isinstance(day, datetime) or not isinstance(day, date):
         raise ValueError("day must be a date, not a datetime")
-    if not target_urn:
-        raise ValueError("target urn is required")
-    _check_urn(target_urn, "target urn")
-    match = _URN_PREFIX.match(target_urn)
-    if not match or not match.group("rest"):
-        raise ValueError(f"target urn must be urn:ngsi-ld:<Type>:<id>, got {target_urn!r}")
-    target_id = match.group("rest")
-    return f"urn:ngsi-ld:{ENTITY_TYPE}:{tenant}:{target_kind}:{target_id}:{Family(family).value}:{day.isoformat()}"
+    return f"urn:ngsi-ld:{ENTITY_TYPE}:{tenant}:{target_kind}:{target_id(target_urn)}:{Family(family).value}:{day.isoformat()}"
 
 
 # ── entity ──────────────────────────────────────────────────────────────────

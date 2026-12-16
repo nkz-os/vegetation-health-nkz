@@ -5,7 +5,7 @@ BioOrchestrator, Crop-Health. Documents what the code in this repo actually
 writes and serves; not an aspirational spec.
 
 Source: `backend/app/services/fiware_integration.py` (`upsert_eo_index`,
-`_entity_id_for_acquisition`, `_index_attribute`) and
+`_entity_id_for_acquisition`, `_index_attribute`) and, for the history of §3,
 `backend/app/api/timeseries_adapter.py`.
 
 ## 1. Entity: `EOProduct`
@@ -127,57 +127,55 @@ do not mix them.
 ### (a) Historical timeseries — Arrow IPC
 
 ```
-GET /api/timeseries/entities/{entity_id}/data
+GET /api/timeseries/entities/{parcelURN}/data
     ?attribute={index}&start_time={iso8601}&end_time={iso8601}[&resolution={n}]&format=arrow
 ```
 
-- `{entity_id}` is the **exact `EOProduct` entity URN** (the id scheme in
-  §1), **not** the parcel URN — the query is `entity_id = %s`, an exact
-  match against `telemetry_events.entity_id`. Since one `EOProduct` exists
-  per acquisition, a single call only returns the rows for that one
-  acquisition's row(s) in `telemetry_events` (effectively 0 or 1 point per
-  attribute per entity, sliced by the time window). To pull a parcel's full
-  history across acquisitions, callers need the BFF endpoint (§3a-bis) or
-  must iterate per-acquisition entity ids.
-- `attribute` — required; lowercase index name (`ndvi`, `evi`, `savi`,
-  `gndvi`, `ndre`); matched as `payload[attribute.lower()]`.
-- `start_time` / `end_time` — ISO 8601; `start_time` inclusive, `end_time`
-  exclusive (`observed_at >= start_time AND observed_at < end_time`). Naive
-  datetimes are treated as UTC.
-- `resolution` — optional; if the row count exceeds it, the series is
+The same series as (a-bis), for callers that read Arrow.
+
+- `{parcelURN}` — the `AgriParcel` URN. Anything that is not a URN is `400`.
+- `attribute` — required; index name, any casing: `ndvi`, `evi`, `savi`,
+  `osavi`, `gndvi`, `ndre` or `ndmi`.
+- `start_time` / `end_time` — ISO 8601 dates or instants, reduced to their UTC
+  day. The window is of **sensing days, both ends included**.
+- `resolution` — optional; if the series has more points than this, it is
   decimated by simple striding (not averaging).
 - `format` — only `arrow` is accepted; anything else is `400`.
 - Auth: standard `require_auth` (gateway-injected `X-Tenant-ID` etc.,
   see §4). Tenant comes from the authenticated user, not from the URL.
 - **Response (data present):** Arrow IPC stream
   (`application/vnd.apache.arrow.stream`), two columns:
-  - `timestamp` — `float64`, Unix epoch **seconds**.
-  - `value` — `float64`, the index's zonal mean (`payload[attribute]["value"]`).
+  - `timestamp` — `float64`, Unix epoch **seconds** of 00:00 UTC of the sensing day.
+  - `value` — `float64`, the index's zonal mean over the parcel.
 - **Response (no data):** `204 No Content` (no body).
 
-### (a-bis) Historical timeseries — BFF JSON (frontend chart)
+### (a-bis) Historical timeseries — BFF JSON
 
 ```
 GET /api/vegetation/bff/history
-    ?entity_id={parcelURN}&index_type={NDVI|EVI|SAVI|GNDVI|NDRE}&start={iso8601}&end={iso8601}
+    ?entity_id={parcelURN}&index_type={index}&start={iso8601}&end={iso8601}
 ```
 
-- `entity_id` here **is the parcel URN** (despite the query-param name) —
-  the handler derives the `EOProduct` id prefix
-  (`urn:ngsi-ld:EOProduct:{tenant}:{parcelShort10}:`) and does a `LIKE`
-  match against `telemetry_events.entity_id`, returning every acquisition
-  for that parcel in the window. This is the endpoint that gives a true
-  multi-point parcel history; the raw Arrow adapter in (a) does not.
-- `index_type` — case-insensitive index name (any casing; lowercased
-  internally), default `NDVI`.
-- Response: `{"points": [{"date": ..., "mean": ..., "min": ..., "max": ...,
-  "std": ...}, ...]}`, ascending by `observed_at`. Empty window →
-  `{"points": []}` (HTTP 200, not 204).
-- Both (a) and (a-bis) read from the `telemetry_events` hypertable, which is
-  populated by the platform's NGSI-LD subscription → telemetry-worker
-  pipeline (TimescaleDB is never written to directly by this module — see
-  platform directive on zero direct DB writes for time-series data). Orion-LD
-  remains the source of truth; `telemetry_events` is a derived read replica.
+- `entity_id` is the **parcel URN** (despite the query-param name); `index_type`
+  (default `NDVI`), `start` and `end` follow the rules of (a).
+- Response: `{"points": [{"date": "YYYY-MM-DD", "mean": ..., "min": ...,
+  "max": ..., "std": ...}, ...]}`, one point per scene, ascending by `date`,
+  the sensing day. `min`, `max` and `std` are `null` when the scene has none.
+  Empty window or unknown index → `{"points": []}` (HTTP 200, not 204).
+  A failed read is `500`, never an empty series.
+
+**Where both come from.** They read the parcel's single-scene optical
+`EOSatelliteImagery` entities (family `s2-indices`; not composites, radar or
+zones) kept in the `telemetry_events` hypertable by the platform's NGSI-LD
+subscription → telemetry-worker pipeline. This module never writes there.
+Orion-LD remains the source of truth; `telemetry_events` is a derived read replica.
+
+- A row is a whole entity as notified (`payload.raw`), and every write of a
+  scene leaves one: the last row (highest `id`) is the scene. If that row is a
+  tombstone (`payload.tombstone`), the scene was withdrawn.
+- `observed_at` is the arrival of the notification, not the acquisition.
+- Entities are read with `nkz_platform_sdk.eo.parse_eo_entities`.
+- A tenant has history from its first notified scene on; `EOProduct` is not read.
 
 ### (b) Current value — Orion-LD query
 
