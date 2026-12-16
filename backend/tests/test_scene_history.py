@@ -158,6 +158,12 @@ def test_a_parcel_urn_with_more_segments(store):
     assert _days(parcel=parcel) == ["2026-12-01"]
 
 
+def test_the_tenant_is_the_row_s(store):
+    """The tenant inside the id is only part of a name: spelled otherwise, the scene still counts."""
+    store(_scene("2026-12-01", tenant="tenant_a"))
+    assert _days() == ["2026-12-01"]
+
+
 def test_a_type_kept_as_its_iri(store):
     store(_scene("2026-12-01"), kind=IRI)
     assert _days() == ["2026-12-01"]

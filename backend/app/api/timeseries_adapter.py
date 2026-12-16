@@ -41,7 +41,7 @@ _SCENES_SQL = """
         WHERE tenant_id = %s
           AND device_id = %s
           AND entity_type = ANY(%s)
-          AND starts_with(entity_id, %s)
+          AND split_part(entity_id, ':', -2) = %s
           AND observed_at >= %s
         ORDER BY entity_id, id DESC
     ) latest
@@ -68,7 +68,7 @@ def _fetch_scenes(tenant_id: str, target: str, since: date) -> list:
             tenant_id,
             f"parcel:{target}",
             _SCENE_TYPES,
-            f"urn:ngsi-ld:{ENTITY_TYPE}:{tenant_id}:parcel:{target}:{Family.S2_INDICES.value}:",
+            Family.S2_INDICES.value,
             datetime.combine(since, time.min, tzinfo=timezone.utc),  # a scene never arrives before its day
         ))
         return [row[0] for row in cur.fetchall()]
