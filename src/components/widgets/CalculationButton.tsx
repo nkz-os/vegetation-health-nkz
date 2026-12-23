@@ -99,7 +99,7 @@ export const CalculationButton: React.FC<CalculationButtonProps> = ({
       )}
 
       {success && (
-        <div className="flex items-center gap-2 text-xs text-green-600 bg-nkz-success-soft p-2 rounded">
+        <div className="flex items-center gap-2 text-xs text-nkz-success-strong bg-nkz-success-soft p-2 rounded">
           <CheckCircle className="w-4 h-4" />
           <span>{t('calculationButton.success')}</span>
         </div>
