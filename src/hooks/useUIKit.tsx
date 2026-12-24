@@ -58,7 +58,7 @@ const FallbackSelect = (props: any) => (
 const FallbackBadge = ({ children, variant, className }: any) => {
   const colorClass = variant === 'success' ? 'bg-green-100 text-green-800' :
                      variant === 'error' ? 'bg-red-100 text-red-800' :
-                     'bg-nkz-warning-soft text-yellow-800';
+                     'bg-nkz-warning-soft text-nkz-warning-strong';
   return (
     <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${colorClass} ${className || ''}`}>
       {children}

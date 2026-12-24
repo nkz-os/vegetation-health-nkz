@@ -90,7 +90,7 @@ export const CloudCoverBadge: React.FC<{
   const badgeClasses = isHigh
     ? 'bg-red-100 text-red-800'
     : isMedium
-    ? 'bg-nkz-warning-soft text-yellow-800'
+    ? 'bg-nkz-warning-soft text-nkz-warning-strong'
     : 'bg-green-100 text-green-800';
 
   return (
