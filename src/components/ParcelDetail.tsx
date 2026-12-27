@@ -300,7 +300,7 @@ const AnalyzeInSeasonForm: React.FC<AnalyzeFormProps> = ({ entityId, seasonId, d
                   on
                     ? isSar
                       ? 'bg-indigo-600 text-white border-transparent'
-                      : 'bg-emerald-600 text-white border-transparent'
+                      : 'bg-nkz-accent-base text-nkz-text-on-accent border-transparent'
                     : 'bg-white text-slate-600 border-slate-300 hover:border-nkz-accent-base'
                 }`}
               >
