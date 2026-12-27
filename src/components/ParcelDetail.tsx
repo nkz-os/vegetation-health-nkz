@@ -359,7 +359,7 @@ const AnalyzeInSeasonForm: React.FC<AnalyzeFormProps> = ({ entityId, seasonId, d
         <button
           onClick={handleSubmit}
           disabled={busy || selected.length === 0}
-          className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-nkz-accent-base text-nkz-text-on-accent font-semibold hover:bg-nkz-accent-strong disabled:opacity-50"
         >
           {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
           {busy
@@ -552,7 +552,7 @@ const NewSeasonForm: React.FC<NewSeasonFormProps> = ({ entityId, onCreated }) =>
         <button
           onClick={handleSubmit}
           disabled={busy}
-          className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-nkz-accent-base text-nkz-text-on-accent font-semibold hover:bg-nkz-accent-strong disabled:opacity-50"
         >
           {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
           {busy ? t('parcelDetail.creating', 'Creating…') : t('parcelDetail.createSeason', 'Create season')}
@@ -778,7 +778,7 @@ const AdvancedSection: React.FC<AdvancedSectionProps> = ({ entityId, onAction })
               <button
                 onClick={handleVra}
                 disabled={vraBusy}
-                className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-nkz-accent-base text-nkz-text-on-accent font-semibold hover:bg-nkz-accent-strong disabled:opacity-50"
               >
                 {vraBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Beaker className="w-3.5 h-3.5" />}
                 {t('zoning.propose', 'Propose zoning')}
@@ -1379,7 +1379,7 @@ export const ParcelDetail: React.FC = () => {
           </button>
           <a
             href={viewerHref}
-            className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+            className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-nkz-accent-base text-nkz-text-on-accent hover:bg-nkz-accent-strong transition-colors"
           >
             <ExternalLink className="w-3.5 h-3.5" />
             {t('parcelDetail.goToViewer', 'Open in viewer')}

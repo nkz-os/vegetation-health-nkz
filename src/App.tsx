@@ -229,7 +229,7 @@ const DashboardContent: React.FC = () => {
                           </td>
                           <td className="p-4 text-right">
                             <button
-                              className="text-white bg-green-600 hover:bg-green-700 px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1 transition-colors"
+                              className="bg-nkz-accent-base text-nkz-text-on-accent hover:bg-nkz-accent-strong px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1 transition-colors"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedEntityId(parcel.id);

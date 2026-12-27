@@ -118,7 +118,7 @@ export const HistoricalChart: React.FC<HistoricalChartProps> = ({ entityId }) =>
           <button
             onClick={handleBuild}
             disabled={building}
-            className="inline-flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 text-sm px-4 py-2 rounded-lg bg-nkz-accent-base text-nkz-text-on-accent font-semibold hover:bg-nkz-accent-strong disabled:opacity-50"
           >
             {building ? 'Building…' : `Build ${selectedIndex} history`}
           </button>
