@@ -93,7 +93,7 @@ export const IndexPillSelector: React.FC<IndexPillSelectorProps> = ({
           ${!isAvailable
             ? 'bg-slate-50 text-slate-300 cursor-not-allowed'
             : isSelected
-              ? (isCustom ? 'bg-purple-600 text-white shadow-md' : 'bg-green-600 text-white shadow-md')
+              ? (isCustom ? 'bg-purple-600 text-white shadow-md' : 'bg-nkz-accent-base text-nkz-text-on-accent shadow-md')
               : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
           }
         `}
